@@ -500,7 +500,9 @@ getCanonicalTime timeType bs
   month = toEnum ((two (o + 2) - 1) `mod` 12)
 
 putTime :: ASN1TimeType -> DateTime -> Maybe TimezoneOffset -> ByteString
-putTime ty dt mtz = BC.pack etime
+putTime ty dt mtz
+  | Just bs <- putCanonicalTime ty dt mtz = bs
+  | otherwise = BC.pack etime
  where
   etime
     | ty == TimeUTC = timePrint "YYMMDDHMIS" dt ++ tzStr
@@ -511,6 +513,51 @@ putTime ty dt mtz = BC.pack etime
     Just tz
       | tz == timezone_UTC -> "Z"
       | otherwise          -> show tz
+
+-- | The bytes of 'putTime' for a date that exists, a time of day within
+-- range, and no time zone or UTC, written directly. time-hourglass's
+-- 'timePrint' gives the same bytes for these; for other dates it may first
+-- normalise the date, depending on whether a rewrite rule fires, so they are
+-- left to it.
+putCanonicalTime ::
+     ASN1TimeType
+  -> DateTime
+  -> Maybe TimezoneOffset
+  -> Maybe ByteString
+putCanonicalTime ty (DateTime (Date y mon d) (TimeOfDay h mi sec ns)) mtz
+  | not validZone = Nothing
+  | y < minYear || y > 9999 = Nothing
+  | d < 1 || d > daysInMonth = Nothing
+  | h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59 = Nothing
+  | ns < 0 || ns >= 1000000000 = Nothing
+  | otherwise = Just $ BI.unsafeCreate (yearLen + 10 + zoneLen) $ \p -> do
+      case ty of
+        TimeUTC -> two p 0 (y `mod` 100)
+        TimeGeneralized -> two p 0 (y `div` 100) >> two p 2 (y `mod` 100)
+      two p yearLen (m + 1)
+      two p (yearLen + 2) d
+      two p (yearLen + 4) (fromIntegral h)
+      two p (yearLen + 6) (fromIntegral mi)
+      two p (yearLen + 8) (fromIntegral sec)
+      when (zoneLen == 1) $ pokeByteOff p (yearLen + 10) (0x5a :: Word8)
+ where
+  m = fromEnum mon
+  (minYear, yearLen) = case ty of
+    TimeUTC         -> (1900, 2)
+    TimeGeneralized -> (1000, 4)
+  (validZone, zoneLen) = case mtz of
+    Nothing -> (True, 0)
+    Just tz | tz == timezone_UTC -> (True, 1)
+            | otherwise          -> (False, 0)
+  leap = (y `mod` 4 == 0 && y `mod` 100 /= 0) || y `mod` 400 == 0
+  daysInMonth = case m of
+    1 -> if leap then 29 else 28
+    _ | m `elem` [3, 5, 8, 10] -> 30
+      | otherwise -> 31
+  two :: Ptr Word8 -> Int -> Int -> IO ()
+  two p o v = do
+    pokeByteOff p o (fromIntegral (0x30 + v `div` 10) :: Word8)
+    pokeByteOff p (o + 1) (fromIntegral (0x30 + v `mod` 10) :: Word8)
 
 putInteger :: Integer -> ByteString
 putInteger = bytesOfInteger
