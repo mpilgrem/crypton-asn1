@@ -73,7 +73,7 @@ import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Unsafe as B
 import           Data.Char (ord, isDigit)
 import           Data.Hourglass
-                   ( Date (..), DateTime (..), NanoSeconds (..)
+                   ( Date (..), DateTime (..), NanoSeconds (..), TimeOfDay (..)
                    , TimezoneOffset (..), timeParseE, timePrint, timezone_UTC
                    , todNSec
                    )
@@ -366,6 +366,7 @@ getOID s
 
 getTime :: ASN1TimeType -> ByteString -> Either ASN1Error ASN1
 getTime timeType bs
+  | Just t <- getCanonicalTime timeType bs = Right t
   | hasNonASCII bs = decodingError "contains non ASCII characters"
   | otherwise =
       case timeParseE format (BC.unpack bs) of -- BC.unpack is safe as we check ASCIIness first
@@ -441,6 +442,36 @@ getTime timeType bs
   hasNonASCII = isJust . B.find (> 0x7f)
 
 -- FIXME need msec printed
+-- | The forms of time that DER requires, YYMMDDHHMMSSZ (UTCTime) and
+-- YYYYMMDDHHMMSSZ (GeneralizedTime), read directly. The result is what
+-- 'getTime' gives for them by way of time-hourglass's 'timeParseE', which
+-- does not check the range of any field: a month of 00 is December and of
+-- 13 is January, and a UTCTime year YY is 19YY from 50 and 20YY below.
+-- Anything else is Nothing.
+getCanonicalTime :: ASN1TimeType -> ByteString -> Maybe ASN1
+getCanonicalTime timeType bs
+  | B.length bs /= len || B.unsafeIndex bs (len - 1) /= 0x5a = Nothing
+  | not (allDigits 0) = Nothing
+  | otherwise = Just $ ASN1Time timeType
+      (DateTime (Date year month (two (o + 4)))
+                (TimeOfDay (fromIntegral (two (o + 6))) (fromIntegral (two (o + 8)))
+                           (fromIntegral (two (o + 10))) 0))
+      (Just timezone_UTC)
+ where
+  -- The length, and the number of year digits beyond two.
+  (len, o) = case timeType of
+    TimeUTC         -> (13, 0)
+    TimeGeneralized -> (15, 2)
+  allDigits !i
+    | i >= len - 1 = True
+    | otherwise = let w = B.unsafeIndex bs i in w >= 0x30 && w <= 0x39 && allDigits (i + 1)
+  digit i = fromIntegral (B.unsafeIndex bs i - 0x30) :: Int
+  two i = 10 * digit i + digit (i + 1)
+  year = case timeType of
+    TimeUTC -> let yy = two 0 in if yy < 50 then 2000 + yy else 1900 + yy
+    TimeGeneralized -> 100 * two 0 + two 2
+  month = toEnum ((two (o + 2) - 1) `mod` 12)
+
 putTime :: ASN1TimeType -> DateTime -> Maybe TimezoneOffset -> ByteString
 putTime ty dt mtz = BC.pack etime
  where
