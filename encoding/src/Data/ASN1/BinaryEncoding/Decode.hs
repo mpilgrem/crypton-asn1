@@ -64,10 +64,9 @@ data Frame
   = Definite !Word64 !ASN1ConstructionType
   | Indefinite !ASN1ConstructionType
 
-data Out a
-  = Values ![a]           -- ^ Values so far, most recent first.
-  | Failed !ASN1Error     -- ^ The first value error.
-
+-- | The loop carries the values so far, most recent first, and the first
+-- value error, if any: once there is one, values are no longer kept and the
+-- rest of the input is only checked for structure.
 decodeWith :: forall a.
      (ASN1Header -> ASN1ConstructionType -> a)
   -> (ASN1Header -> ASN1 -> ByteString -> a)
@@ -75,17 +74,17 @@ decodeWith :: forall a.
   -> (ASN1Header -> Maybe ASN1Error)
   -> ByteString
   -> Either ASN1Error [a]
-decodeWith onStart onPrim onEnd checkHeader input = go 0 [] (Values [])
+decodeWith onStart onPrim onEnd checkHeader input = go 0 [] [] Nothing
  where
   !len = B.length input
 
   -- Read the next header at position i.
-  go :: Int -> [Frame] -> Out a -> Either ASN1Error [a]
-  go !i stack out
+  go :: Int -> [Frame] -> [a] -> Maybe ASN1Error -> Either ASN1Error [a]
+  go !i stack acc err
     | i >= len = case stack of
-        [] -> case out of
-          Values vs -> Right (reverse vs)
-          Failed e  -> Left e
+        [] -> case err of
+          Nothing -> Right (reverse acc)
+          Just e  -> Left e
         _  -> Left ParsingPartial
     | otherwise = case readHeader input len i of
         HeaderPartial -> Left ParsingPartial
@@ -94,102 +93,95 @@ decodeWith onStart onPrim onEnd checkHeader input = go 0 [] (Values [])
             ++ ":Failed reading: non canonical encoding of long tag")
         HeaderOk hdr@(ASN1Header cl tag pc hlen) j
           | cl == Universal && tag == 0 -> case stack of
-              [] -> go j stack out
+              [] -> go j stack acc err
               Definite _ _ : _ -> Left StreamUnexpectedEOC
-              Indefinite ct : rest ->
-                terminate j rest (emit (onEnd ct) out) go
+              Indefinite ct : rest -> terminate j rest (emit (onEnd ct) acc err) err
           | pc ->
               let ct = construction hdr
-                  frame = case hlen of
-                    LenIndefinite -> Indefinite ct
-                    LenShort n    -> Definite (fromIntegral j + fromIntegral n) ct
-                    LenLong _ n   -> Definite (fromIntegral j + fromIntegral n) ct
-                  out' = case checkHeader hdr of
-                    Nothing  -> emit (onStart hdr ct) out
-                    Just err -> failWith err out
-              in  terminate j (frame : stack) out' go
+                  stack' = frame ct hlen j : stack
+              in  case err of
+                    Just _ -> terminate j stack' acc err
+                    Nothing -> case checkHeader hdr of
+                      Nothing -> terminate j stack' (onStart hdr ct : acc) err
+                      e       -> terminate j stack' [] e
           | otherwise -> case hlen of
               LenIndefinite -> Left StreamInfinitePrimitive
-              LenShort n -> primitive hdr j (fromIntegral n) stack out
-              LenLong _ n -> primitive hdr j (fromIntegral n) stack out
+              LenShort n -> primitive hdr j (fromIntegral n) stack acc err
+              LenLong _ n -> primitive hdr j (fromIntegral n) stack acc err
 
   -- A primitive whose header ends at j, with the length its header gives.
-  primitive :: ASN1Header -> Int -> Word64 -> [Frame] -> Out a
+  primitive :: ASN1Header -> Int -> Word64 -> [Frame] -> [a] -> Maybe ASN1Error
             -> Either ASN1Error [a]
-  primitive hdr !j plen stack out
+  primitive hdr !j plen stack acc err
     | plen == 0 =
         -- The event parser read the header and the empty contents as one.
-        terminate j stack (value hdr B.empty out) go
+        value hdr B.empty j stack acc err
     | otherwise =
         -- The event parser read the header, ended any construction that
         -- ends with it, and then read the contents: a construction ended
-        -- between a header and its contents is an unexpected situation.
-        terminateCount j stack 0 $ \stack' ended ->
-          let out' | ended > (0 :: Int) =
-                       failWith (StreamUnexpectedSituation (show (Header hdr))) out
-                   | otherwise = out
-              n = fromIntegral plen :: Int
-          in  if n <= 0
-                then
-                  -- As the event parser reads this case.
-                  if j >= len
+        -- between a header and its contents is an unexpected situation,
+        -- and their End values are not emitted.
+        let !ended = endsAt (fromIntegral j) stack 0
+            n = fromIntegral plen :: Int
+        in  if ended < 0 then Left StreamConstructionWrongSize else
+            let stack' = drop ended stack
+                next !k p
+                  | ended == 0 = value hdr p k stack' acc err
+                  | otherwise = case err of
+                      Nothing -> terminate k stack' []
+                        (Just (StreamUnexpectedSituation (show (Header hdr))))
+                      Just _ -> terminate k stack' acc err
+            in  if n <= 0
+                  then
+                    -- As the event parser reads this case.
+                    if j >= len then Left ParsingPartial else next j B.empty
+                  else if n > len - j
                     then Left ParsingPartial
-                    else terminate j stack' (valueIfOk ended hdr B.empty out') go
-                else if n > len - j
-                  then Left ParsingPartial
-                  else
-                    let p = B.unsafeTake n (B.unsafeDrop j input)
-                    in  terminate (j + n) stack'
-                          (valueIfOk ended hdr p out') go
+                    else next (j + n) (B.unsafeTake n (B.unsafeDrop j input))
 
-  valueIfOk :: Int -> ASN1Header -> ByteString -> Out a -> Out a
-  valueIfOk ended hdr p out
-    | ended > 0 = out
-    | otherwise = value hdr p out
-
-  value :: ASN1Header -> ByteString -> Out a -> Out a
-  value _ _ out@(Failed _) = out
-  value hdr p out = case checkHeader hdr of
-    Just err -> failWith err out
-    Nothing -> case decodePrimitive hdr p of
-      Left err -> failWith err out
-      Right v  -> emit (onPrim hdr v p) out
+  -- Decode a primitive's contents p, which end at position k, and continue.
+  value :: ASN1Header -> ByteString -> Int -> [Frame] -> [a] -> Maybe ASN1Error
+        -> Either ASN1Error [a]
+  value hdr p !k stack acc err = case err of
+    Just _ -> terminate k stack acc err
+    Nothing -> case checkHeader hdr of
+      Just e -> terminate k stack [] (Just e)
+      Nothing -> case decodePrimitive hdr p of
+        Left e  -> terminate k stack [] (Just e)
+        Right v -> terminate k stack (onPrim hdr v p : acc) err
 
   -- End every construction that ends at position i, then continue.
-  terminate :: Int -> [Frame] -> Out a
-            -> (Int -> [Frame] -> Out a -> Either ASN1Error [a])
-            -> Either ASN1Error [a]
-  terminate !i stack out k = case stack of
+  terminate :: Int -> [Frame] -> [a] -> Maybe ASN1Error -> Either ASN1Error [a]
+  terminate !i stack acc err = case stack of
     Definite end ct : rest
       | pos > end  -> Left StreamConstructionWrongSize
-      | pos == end -> terminate i rest (emit (onEnd ct) out) k
-    _ -> k i stack out
+      | pos == end -> terminate i rest (emit (onEnd ct) acc err) err
+    _ -> go i stack acc err
    where
     pos = fromIntegral i :: Word64
+{-# INLINE decodeWith #-}
 
-  -- As 'terminate', for the position between a header and its contents,
-  -- counting the constructions it ends. Their End values are not emitted:
-  -- the pairing of events fails at the header before them.
-  terminateCount :: Int -> [Frame] -> Int
-                 -> ([Frame] -> Int -> Either ASN1Error [a])
-                 -> Either ASN1Error [a]
-  terminateCount !i stack !ended k = case stack of
-    Definite end _ : rest
-      | pos > end  -> Left StreamConstructionWrongSize
-      | pos == end -> terminateCount i rest (ended + 1) k
-    _ -> k stack ended
-   where
-    pos = fromIntegral i :: Word64
+-- | The frame of a construction whose header, with the given length, ends
+-- at position j.
+frame :: ASN1ConstructionType -> ASN1Length -> Int -> Frame
+frame ct hlen j = case hlen of
+  LenIndefinite -> Indefinite ct
+  LenShort n    -> Definite (fromIntegral j + fromIntegral n) ct
+  LenLong _ n   -> Definite (fromIntegral j + fromIntegral n) ct
+{-# INLINE frame #-}
 
-emit :: a -> Out a -> Out a
-emit v (Values vs) = Values (v : vs)
-emit _ out         = out
+-- | The number of constructions ending at a position, from the innermost,
+-- or -1 if the innermost one not ending there ends before it.
+endsAt :: Word64 -> [Frame] -> Int -> Int
+endsAt !pos (Definite end _ : rest) !n
+  | pos > end  = -1
+  | pos == end = endsAt pos rest (n + 1)
+endsAt _ _ n = n
+
+emit :: a -> [a] -> Maybe ASN1Error -> [a]
+emit v acc Nothing = v : acc
+emit _ acc _       = acc
 {-# INLINE emit #-}
-
-failWith :: ASN1Error -> Out a -> Out a
-failWith err (Values _) = Failed err
-failWith _ out          = out
-{-# INLINE failWith #-}
 
 construction :: ASN1Header -> ASN1ConstructionType
 construction (ASN1Header Universal 0x10 _ _) = Sequence
