@@ -14,6 +14,14 @@ and this project adheres to the
   lazy decoding with representation-preserving alternatives.
 * Module `Data.ASN1.Encoding` uses more expressive type variables in signatures,
   allowing better error messages.
+* Faster decoding and encoding, with unchanged results. Decoding reads the
+  input in one strict pass rather than splitting it into events and pairing
+  them; INTEGERs are converted in linear time with `ghc-bignum` (GHC >= 9.0);
+  OIDs and the DER forms of UTCTime and GeneralizedTime are read directly;
+  `encodeASN1 DER`, `putHeader` and `toByteString` write into one buffer.
+  Decoding a typical X.509 certificate is about six times faster, with a
+  quarter of the allocation. With GHC >= 9.0 the package depends on
+  `ghc-bignum`.
 
 ## 0.11.0 - 2026-11-19
 
