@@ -3,6 +3,9 @@
 {-# LANGUAGE MagicHash     #-}
 {-# LANGUAGE UnboxedTuples #-}
 
+-- The extensions are used only with GHC 9.0 and later (ghc-bignum).
+{- HLINT ignore "Unused LANGUAGE pragma" -}
+
 {- |
 Module      : Data.ASN1.Internal
 License     : BSD-style

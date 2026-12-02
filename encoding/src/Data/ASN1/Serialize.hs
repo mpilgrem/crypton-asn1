@@ -114,7 +114,7 @@ varSize = go 0
 
 -- | Write the 'varSize' bytes of the base-128 encoding of a long tag.
 pokeVar :: Ptr Word8 -> Int -> Int -> IO ()
-pokeVar p n x = go (n - 1) x
+pokeVar p n = go (n - 1)
  where
   go !k !v
     | k < 0     = pure ()
