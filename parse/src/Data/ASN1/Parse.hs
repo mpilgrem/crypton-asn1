@@ -40,9 +40,11 @@ newtype ParseASN1 a = P { runP :: [ASN1] -> Either String (a, [ASN1]) }
 
 instance Functor ParseASN1 where
   fmap f m = P (fmap (first f) . runP m)
+  {-# INLINE fmap #-}
 
 instance Applicative ParseASN1 where
   pure a = P $ \s -> Right (a, s)
+  {-# INLINE pure #-}
 
   (<*>) mf ma = P $ \s ->
     case runP mf s of
@@ -51,6 +53,7 @@ instance Applicative ParseASN1 where
         case runP ma s2 of
           Left err      -> Left err
           Right (a, s3) -> Right (f a, s3)
+  {-# INLINE (<*>) #-}
 
 instance Monad ParseASN1 where
   return = pure
@@ -59,6 +62,7 @@ instance Monad ParseASN1 where
     case runP m1 s of
       Left err      -> Left err
       Right (a, s2) -> runP (m2 a) s2
+  {-# INLINE (>>=) #-}
 
 instance Alternative ParseASN1 where
   empty = P $ \_ -> Left "empty Alternative"
@@ -67,6 +71,7 @@ instance Alternative ParseASN1 where
     case runP m1 s of
       Left _        -> runP m2 s
       Right (a, s2) -> Right (a, s2)
+  {-# INLINE (<|>) #-}
 
 instance MonadFail ParseASN1 where
   fail = throwParseError
@@ -184,3 +189,16 @@ getMany getOne =
   hasNext >>= \case
     True -> liftM2 (:) getOne (getMany getOne)
     False -> pure []
+
+{-# INLINE runParseASN1State #-}
+{-# INLINABLE runParseASN1 #-}
+{-# INLINE throwParseError #-}
+{-# INLINE get #-}
+{-# INLINE put #-}
+{-# INLINABLE onNextContainer #-}
+{-# INLINABLE onNextContainerMaybe #-}
+{-# INLINE getNext #-}
+{-# INLINE getNextMaybe #-}
+{-# INLINE hasNext #-}
+{-# INLINABLE getObject #-}
+{-# INLINABLE getMany #-}
