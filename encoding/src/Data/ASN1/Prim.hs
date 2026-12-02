@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE ViewPatterns #-}
 
 {- |
@@ -48,7 +49,8 @@ import           Control.Monad ( unless )
 import           Data.ASN1.BitArray ( BitArray (..), toBitArray )
 import           Data.ASN1.Error ( ASN1Error (..) )
 import           Data.ASN1.Internal
-                   ( bytesOfInt, intOfBytes, putVarEncodingIntegral, uintOfBytes
+                   ( bytesOfInteger, intOfBytes, integerOfBytes
+                   , putVarEncodingIntegral, uintOfBytes
                    )
 import           Data.ASN1.Serialize ( putHeader )
 import           Data.ASN1.Stream ( getConstructedEnd )
@@ -62,7 +64,7 @@ import           Data.ASN1.Types.Lowlevel
                    , ASN1Length (..)
                    )
 import           Data.Bits
-                   ( (.&.), (.|.), clearBit, countTrailingZeros, shiftL, shiftR
+                   ( (.&.), (.|.), bit, countTrailingZeros, shiftL, shiftR
                    , testBit
                    )
 import           Data.ByteString ( ByteString )
@@ -75,8 +77,6 @@ import           Data.Hourglass
                    , TimezoneOffset (..), timeParseE, timePrint, timezone_UTC
                    , todNSec
                    )
-import           Data.List ( unfoldr )
-import qualified Data.List.NonEmpty as NE
 import           Data.Maybe ( isJust )
 import           Data.Word ( Word64, Word8 )
 import           Prelude hiding ( exp, exponent )
@@ -239,11 +239,11 @@ getEnumerated s = Enumerated <$> getIntegerRaw "enumerated" s
 getIntegerRaw :: String -> ByteString -> Either ASN1Error Integer
 getIntegerRaw typestr s
   | B.length s == 0 = Left . TypeDecodingFailed $ typestr ++ ": null encoding"
-  | B.length s == 1 = Right $ snd $ intOfBytes s
+  | B.length s == 1 = Right $ integerOfBytes s
   | otherwise =
       if (v1 == 0xff && testBit v2 7) || (v1 == 0x0 && not ( testBit v2 7))
         then Left . TypeDecodingFailed $ typestr ++ ": not shortest encoding"
-        else Right $ snd $ intOfBytes s
+        else Right $ integerOfBytes s
  where
   v1 = s `B.index` 0
   v2 = s `B.index` 1
@@ -331,30 +331,38 @@ getNull s
 
 -- | Return an OID.
 getOID :: ByteString -> Either ASN1Error ASN1
-getOID s = case B.unpack s of
-  [] -> Left $ TypeDecodingFailed "OID: no data"
-  (x : xs) -> Right $ OID
-    ( fromIntegral (x `div` 40)
-    : fromIntegral (x `mod` 40)
-    : groupOID xs
-    )
+getOID s
+  | B.null s = Left $ TypeDecodingFailed "OID: no data"
+  | otherwise = Right $ OID
+      ( fromIntegral (x `div` 40)
+      : fromIntegral (x `mod` 40)
+      : arcs 1
+      )
  where
-  groupOID :: [Word8] -> [Integer]
-  groupOID =
-    map (foldl (\acc n -> (acc `shiftL` 7) + fromIntegral n) 0) . groupSubOID
-
-  groupSubOIDHelper [] = Nothing
-  groupSubOIDHelper l  = Just $ spanSubOIDbound l
-
-  groupSubOID :: [Word8] -> [[Word8]]
-  groupSubOID = unfoldr groupSubOIDHelper
-
-  spanSubOIDbound [] = ([], [])
-  spanSubOIDbound (a:as) = if testBit a 7
-    then (clearBit a 7 : ys, zs)
-    else ([a], as)
-   where
-    (ys, zs) = spanSubOIDbound as
+  -- The first two arcs come from the first byte alone. Each further arc is
+  -- a group of bytes with the top bit set, ended by one without it or by
+  -- the end of the contents, of 7 bits each, most significant first.
+  x = B.unsafeHead s
+  n = B.length s
+  arcs :: Int -> [Integer]
+  arcs i
+    | i >= n    = []
+    | otherwise = small i 0
+  -- Accumulate in a Word64 while the value has at most 57 bits.
+  small :: Int -> Word64 -> [Integer]
+  small !i !acc =
+    let b = B.unsafeIndex s i
+        !acc' = (acc `shiftL` 7) .|. fromIntegral (b .&. 0x7f)
+    in  if testBit b 7 && i + 1 < n
+          then if acc' < bit 57 then small (i + 1) acc' else big (i + 1) (toInteger acc')
+          else let !v = toInteger acc' in v : arcs (i + 1)
+  big :: Int -> Integer -> [Integer]
+  big !i !acc =
+    let b = B.unsafeIndex s i
+        !acc' = (acc `shiftL` 7) .|. fromIntegral (b .&. 0x7f)
+    in  if testBit b 7 && i + 1 < n
+          then big (i + 1) acc'
+          else acc' : arcs (i + 1)
 
 getTime :: ASN1TimeType -> ByteString -> Either ASN1Error ASN1
 getTime timeType bs
@@ -447,7 +455,7 @@ putTime ty dt mtz = BC.pack etime
       | otherwise          -> show tz
 
 putInteger :: Integer -> ByteString
-putInteger i = B.pack $ NE.toList $ bytesOfInt i
+putInteger = bytesOfInteger
 
 putBitString :: BitArray -> ByteString
 putBitString (BitArray n bits) =

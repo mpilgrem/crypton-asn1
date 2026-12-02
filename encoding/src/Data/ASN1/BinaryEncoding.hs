@@ -20,7 +20,7 @@ import           Data.ASN1.Encoding
                    )
 import           Data.ASN1.Error ( ASN1Error (..) )
 import           Data.ASN1.Prim ( encodeConstructed, encodePrimitive )
-import           Data.ASN1.Types ( ASN1 (..), ASN1ConstructionType (..) )
+import           Data.ASN1.Types ( ASN1 (..) )
 import           Data.ASN1.Types.Lowlevel
                    ( ASN1Event, ASN1Header (..), ASN1Length (..) )
 import qualified Data.ByteString.Lazy as L
