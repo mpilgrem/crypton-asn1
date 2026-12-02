@@ -21,6 +21,7 @@ import           Data.ASN1.Encoding
 import           Data.ASN1.Error ( ASN1Error (..) )
 import           Data.ASN1.Types.Lowlevel
                    ( ASN1Header (..), ASN1Length (..) )
+import           Data.Bits ( shiftL )
 import qualified Data.ByteString.Lazy as L
 
 -- | Basic Encoding Rules (BER).
@@ -56,6 +57,9 @@ checkDER (ASN1Header _ _ _ len) = checkLength len
     | n == 1 && i < 0x80  =
         Just $ PolicyFailed "DER" "long length should be a short length"
     | n == 1 && i >= 0x80 = Nothing
-    | otherwise = if i >= 2^((n-1)*8) && i < 2^(n*8)
+    | otherwise = if i >= pow256 (n - 1) && i < pow256 n
         then Nothing
         else Just $ PolicyFailed "DER" "long length is not shortest"
+  -- 256 ^ k as an Int, wrapping as (^) does: 0 from k = 8.
+  pow256 :: Int -> Int
+  pow256 k = 1 `shiftL` (8 * k)
