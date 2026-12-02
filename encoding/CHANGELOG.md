@@ -22,6 +22,10 @@ and this project adheres to the
   Decoding a typical X.509 certificate is about six times faster, with a
   quarter of the allocation. With GHC >= 9.0 the package depends on
   `ghc-bignum`.
+* Decoding and encoding a long OID arc takes time linear in its length,
+  rather than quadratic.
+* `Data.ASN1.Prim` exports `encodePrimitiveData`, the contents octets of a
+  primitive value.
 
 ## 0.11.0 - 2026-11-19
 

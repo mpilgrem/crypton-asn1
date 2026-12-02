@@ -22,10 +22,10 @@ module Data.ASN1.BinaryEncoding.Encode
   ) where
 
 import           Data.ASN1.Prim
-                   ( encodeHeader, encodePrimitive, mkSmallestLength )
+                   ( encodeHeader, encodePrimitiveData, mkSmallestLength )
 import           Data.ASN1.Serialize ( headerSize, pokeHeader )
 import           Data.ASN1.Types ( ASN1 (..) )
-import           Data.ASN1.Types.Lowlevel ( ASN1Event (..), ASN1Header )
+import           Data.ASN1.Types.Lowlevel ( ASN1Header )
 import           Data.ByteString ( ByteString )
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Internal as BI
@@ -80,12 +80,10 @@ node start children size =
   in  Node (headerSize hdr + size) hdr children
 
 leaf :: ASN1 -> Tree
-leaf v = case encodePrimitive v of
-  (_, [Header hdr, Primitive b]) ->
-    -- The header first: it is what fails for a value that is not a
-    -- primitive.
-    hdr `seq` Leaf (headerSize hdr + B.length b) hdr b
-  _ -> error "Data.ASN1.BinaryEncoding.Encode: unexpected primitive encoding"
+leaf v =
+  let b = encodePrimitiveData v
+      hdr = encodeHeader False (mkSmallestLength (B.length b)) v
+  in  hdr `seq` Leaf (headerSize hdr + B.length b) hdr b
 
 writeTrees :: Ptr Word8 -> [Tree] -> IO ()
 writeTrees _ [] = pure ()

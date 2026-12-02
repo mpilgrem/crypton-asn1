@@ -19,6 +19,7 @@ module Data.ASN1.Prim
   , encodeHeader
   , encodePrimitiveHeader
   , encodePrimitive
+  , encodePrimitiveData
   , decodePrimitive
   , encodeConstructed
   , encodeList
@@ -120,6 +121,8 @@ encodeHeader _ _ (End _)                       = error "this should not happen"
 encodePrimitiveHeader :: ASN1Length -> ASN1 -> ASN1Header
 encodePrimitiveHeader = encodeHeader False
 
+-- | The contents octets of a primitive value, as 'encodePrimitive' encodes
+-- them. Fails for 'Start' and 'End'.
 encodePrimitiveData :: ASN1 -> ByteString
 encodePrimitiveData (Boolean b)         = B.singleton (if b then 0xff else 0)
 encodePrimitiveData (IntVal i)          = putInteger i
