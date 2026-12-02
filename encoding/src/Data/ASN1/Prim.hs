@@ -45,12 +45,12 @@ module Data.ASN1.Prim
   ) where
 
 import           Control.Arrow ( first )
-import           Control.Monad ( unless )
+import           Control.Monad ( forM_, unless, when )
 import           Data.ASN1.BitArray ( BitArray (..), toBitArray )
 import           Data.ASN1.Error ( ASN1Error (..) )
 import           Data.ASN1.Internal
-                   ( bytesOfInteger, intOfBytes, integerOfBytes
-                   , putVarEncodingIntegral, uintOfBytes
+                   ( bytesOfInteger, intOfBytes, integerOfBytes, magnitudeBytes
+                   , naturalOfBytes, uintOfBytes
                    )
 import           Data.ASN1.Serialize ( putHeader )
 import           Data.ASN1.Stream ( getConstructedEnd )
@@ -64,12 +64,17 @@ import           Data.ASN1.Types.Lowlevel
                    , ASN1Length (..)
                    )
 import           Data.Bits
-                   ( (.&.), (.|.), bit, countTrailingZeros, shiftL, shiftR
+                   ( (.&.), (.|.), bit, countLeadingZeros, countTrailingZeros
+                   , shiftL, shiftR
                    , testBit
                    )
 import           Data.ByteString ( ByteString )
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
+import qualified Data.ByteString.Internal as BI
+import qualified Data.List as L
+import           Foreign.Ptr ( Ptr, plusPtr )
+import           Foreign.Storable ( pokeByteOff )
 import qualified Data.ByteString.Unsafe as B
 import           Data.Char (ord, isDigit)
 import           Data.Hourglass
@@ -347,22 +352,44 @@ getOID s
   arcs :: Int -> [Integer]
   arcs i
     | i >= n    = []
-    | otherwise = small i 0
-  -- Accumulate in a Word64 while the value has at most 57 bits.
-  small :: Int -> Word64 -> [Integer]
-  small !i !acc =
-    let b = B.unsafeIndex s i
-        !acc' = (acc `shiftL` 7) .|. fromIntegral (b .&. 0x7f)
-    in  if testBit b 7 && i + 1 < n
-          then if acc' < bit 57 then small (i + 1) acc' else big (i + 1) (toInteger acc')
-          else let !v = toInteger acc' in v : arcs (i + 1)
-  big :: Int -> Integer -> [Integer]
-  big !i !acc =
-    let b = B.unsafeIndex s i
-        !acc' = (acc `shiftL` 7) .|. fromIntegral (b .&. 0x7f)
-    in  if testBit b 7 && i + 1 < n
-          then big (i + 1) acc'
-          else acc' : arcs (i + 1)
+    | otherwise =
+        let !e = groupEnd i
+            !v | e - i < 8 = toInteger (small i e 0)
+               | otherwise = naturalOfBytes (repack i e)
+        in  v : arcs (e + 1)
+  -- The last byte of the group starting at i.
+  groupEnd :: Int -> Int
+  groupEnd !j
+    | testBit (B.unsafeIndex s j) 7 && j + 1 < n = groupEnd (j + 1)
+    | otherwise = j
+  -- At most eight groups of 7 bits: at most 56 bits.
+  small :: Int -> Int -> Word64 -> Word64
+  small !i !e !acc
+    | i > e = acc
+    | otherwise =
+        small (i + 1) e ((acc `shiftL` 7) .|. fromIntegral (B.unsafeIndex s i .&. 0x7f))
+  -- The 7-bit groups of bytes i to e, as big-endian bytes.
+  repack :: Int -> Int -> ByteString
+  repack i e =
+    let !k = e - i + 1
+        !m = (7 * k + 7) `div` 8
+    in  BI.unsafeCreate m $ \p -> do
+          let go !j !acc !nbits !pos
+                | j < i = when (pos >= 0) $
+                    -- The remaining bits, then zeros.
+                    pokeByteOff p pos (fromIntegral acc :: Word8)
+                      >> zeros (pos - 1)
+                | otherwise = do
+                    let acc' = acc .|. (fromIntegral (B.unsafeIndex s j .&. 0x7f) `shiftL` nbits)
+                        nbits' = nbits + 7
+                    if nbits' >= 8
+                      then do
+                        pokeByteOff p pos (fromIntegral acc' :: Word8)
+                        go (j - 1) (acc' `shiftR` 8) (nbits' - 8) (pos - 1)
+                      else go (j - 1) acc' nbits' pos
+              zeros !pos = when (pos >= 0) $
+                pokeByteOff p pos (0 :: Word8) >> zeros (pos - 1)
+          go e (0 :: Word) (0 :: Int) (m - 1)
 
 getTime :: ASN1TimeType -> ByteString -> Either ASN1Error ASN1
 getTime timeType bs
@@ -501,14 +528,68 @@ putString l = l
 putOID :: [Integer] -> ByteString
 putOID oids = case oids of
   (oid1:oid2:suboids) ->
-    let eoidclass = fromIntegral (oid1 * 40 + oid2)
-        subeoids  = B.concat $ map encode suboids
-    in  B.cons eoidclass subeoids
+    -- The first byte is the low byte of oid1 * 40 + oid2. Each further arc
+    -- is its 7-bit groups, most significant first, with the top bit set on
+    -- all but the last; zero is one byte and a negative arc nothing.
+    let eoidclass = fromIntegral (oid1 * 40 + oid2) :: Word8
+        arcs = map arc suboids
+        total = L.foldl' (\acc a -> acc + arcSize a) 1 arcs
+    in  BI.unsafeCreate total $ \p -> do
+          pokeByteOff p 0 eoidclass
+          writeArcs (p `plusPtr` 1) arcs
   _ -> error ("invalid OID format " ++ show oids)
  where
-  encode x
-    | x == 0    = B.singleton 0
-    | otherwise = putVarEncodingIntegral x
+  arc :: Integer -> Arc
+  arc x
+    | x == 0 = ArcSmall 0 1
+    | x < 0 = ArcNone
+    | x < bit 63 =
+        let w = fromInteger x :: Word64
+        in  ArcSmall w ((64 - countLeadingZeros w + 6) `div` 7)
+    | otherwise =
+        let mb = magnitudeBytes x
+            bits = 8 * B.length mb - countLeadingZeros (B.unsafeHead mb)
+        in  ArcBig mb ((bits + 6) `div` 7)
+
+data Arc
+  = ArcNone
+  | ArcSmall !Word64 !Int      -- ^ The value and its number of groups.
+  | ArcBig !ByteString !Int    -- ^ The big-endian bytes and the number of groups.
+
+arcSize :: Arc -> Int
+arcSize ArcNone        = 0
+arcSize (ArcSmall _ g) = g
+arcSize (ArcBig _ g)   = g
+
+writeArcs :: Ptr Word8 -> [Arc] -> IO ()
+writeArcs _ [] = pure ()
+writeArcs p (a : as) = do
+  writeArc p a
+  writeArcs (p `plusPtr` arcSize a) as
+
+-- | Write the groups of an arc, the last one at offset g - 1.
+writeArc :: Ptr Word8 -> Arc -> IO ()
+writeArc _ ArcNone = pure ()
+writeArc p (ArcSmall w g) =
+  forM_ [0 .. g - 1] $ \k ->
+    pokeByteOff p k (group k g (fromIntegral (w `shiftR` (7 * (g - 1 - k)))))
+writeArc p (ArcBig mb g) = go (B.length mb - 1) (0 :: Word) (0 :: Int) (g - 1)
+ where
+  go !j !acc !nbits !pos
+    | pos < 0 = pure ()
+    | nbits >= 7 = do
+        pokeByteOff p pos (group pos g (fromIntegral acc))
+        go j (acc `shiftR` 7) (nbits - 7) (pos - 1)
+    | j < 0 = pokeByteOff p pos (group pos g (fromIntegral acc))
+    | otherwise =
+        go (j - 1) (acc .|. (fromIntegral (B.unsafeIndex mb j) `shiftL` nbits))
+           (nbits + 8) pos
+
+-- | The group at offset k of g: its low 7 bits, with the top bit set unless
+-- it is the last.
+group :: Int -> Int -> Word8 -> Word8
+group k g w = (w .&. 0x7f) .|. (if k == g - 1 then 0 else 0x80)
+{-# INLINE group #-}
 
 putDouble :: Double -> ByteString
 putDouble d

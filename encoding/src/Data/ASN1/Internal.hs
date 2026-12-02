@@ -21,6 +21,8 @@ module Data.ASN1.Internal
   , bytesOfInt
   , integerOfBytes
   , bytesOfInteger
+  , naturalOfBytes
+  , magnitudeBytes
   , putVarEncodingIntegral
   ) where
 
@@ -165,4 +167,29 @@ bytesOfInteger i
                   pokeByteOff p k (complement w)
 #else
 bytesOfInteger = B.pack . NE.toList . bytesOfInt
+#endif
+
+-- | The non-negative integer whose big-endian representation is the given
+-- bytes (zero for none), in time linear in their number with GHC 9.0 and
+-- later.
+naturalOfBytes :: ByteString -> Integer
+#if MIN_VERSION_base(4,15,0)
+naturalOfBytes b
+  | B.null b  = 0
+  | otherwise = unsignedOfBytes b
+#else
+naturalOfBytes = B.foldl' (\acc w -> (acc `shiftL` 8) .|. fromIntegral w) 0
+#endif
+
+-- | The big-endian bytes of a positive integer, with no leading zero byte.
+magnitudeBytes :: Integer -> ByteString
+#if MIN_VERSION_base(4,15,0)
+magnitudeBytes m =
+  let !nb = I# (word2Int# (integerSizeInBase# 256## m))
+  in  BI.unsafeCreate nb $ \p -> do
+        let !(Ptr dst) = p
+        _ <- integerToAddr m dst 1#
+        pure ()
+#else
+magnitudeBytes = B.pack . NE.toList . bytesOfUInt
 #endif
