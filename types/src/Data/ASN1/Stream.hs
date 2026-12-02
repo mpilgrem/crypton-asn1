@@ -1,3 +1,5 @@
+{-# LANGUAGE BangPatterns #-}
+
 {- |
 Module      : Data.ASN1.Stream
 License     : BSD-style
@@ -35,26 +37,24 @@ getConstructedEnd ::
      -- ^ The number of additional 'Start' values encountered, @0@ initially.
   -> [ASN1]
   -> ([ASN1], [ASN1])
--- The given list is empty.
-getConstructedEnd _ [] = ([], [])
+--
+-- The two lists are produced by separate traversals of the given list, so
+-- that neither builds a pair for each value.
+getConstructedEnd i xs = (takeConstructed i xs, dropConstructed i xs)
 
--- The first item is another 'Start'.
-getConstructedEnd i (x@(Start _) : xs) =
-  let (ys, zs) = getConstructedEnd (i + 1) xs
-  in  (x : ys, zs)
+takeConstructed :: Int -> [ASN1] -> [ASN1]
+takeConstructed !_ [] = []
+takeConstructed i (x@(Start _) : xs) = x : takeConstructed (i + 1) xs
+takeConstructed 0 (End _ : _) = []
+takeConstructed i (x@(End _) : xs) = x : takeConstructed (i - 1) xs
+takeConstructed i (x : xs) = x : takeConstructed i xs
 
--- The first item is the corresponding 'End'.
-getConstructedEnd 0 ((End _) : xs) = ([], xs)
-
--- The first item is an 'End', but not the corresponding 'End'.
-getConstructedEnd i (x@(End _) : xs) =
-  let (ys, zs) = getConstructedEnd (i - 1) xs
-  in  (x : ys, zs)
-
--- The first item is not an 'End' or another 'Start'.
-getConstructedEnd i (x : xs) =
-  let (ys, zs) = getConstructedEnd i xs
-  in  (x : ys, zs)
+dropConstructed :: Int -> [ASN1] -> [ASN1]
+dropConstructed !_ [] = []
+dropConstructed i (Start _ : xs) = dropConstructed (i + 1) xs
+dropConstructed 0 (End _ : xs) = xs
+dropConstructed i (End _ : xs) = dropConstructed (i - 1) xs
+dropConstructed i (_ : xs) = dropConstructed i xs
 
 -- | For the given list of 'ASN1Repr' pairs:
 --
@@ -92,23 +92,18 @@ getConstructedEndRepr' ::
      -- ^ The number of 'Start' values encountered.
   -> [ASN1Repr]
   -> ([ASN1Repr], [ASN1Repr])
--- The given list is empty.
-getConstructedEndRepr' _ [] = ([], [])
+getConstructedEndRepr' i xs = (takeRepr i xs, dropRepr i xs)
 
--- There is no, or no longer a, corresponding 'Start'.
-getConstructedEndRepr' 0 xs = ([], xs)
+takeRepr :: Int -> [ASN1Repr] -> [ASN1Repr]
+takeRepr !_ [] = []
+takeRepr 0 _ = []
+takeRepr i (x@(Start _, _) : xs) = x : takeRepr (i + 1) xs
+takeRepr i (x@(End _, _) : xs) = x : takeRepr (i - 1) xs
+takeRepr i (x : xs) = x : takeRepr i xs
 
--- The first item is another 'Start'.
-getConstructedEndRepr' i (x@(Start _, _) : xs) =
-  let (ys, zs) = getConstructedEndRepr' (i + 1) xs
-  in  (x : ys, zs)
-
--- The first item is an 'End'.
-getConstructedEndRepr' i (x@(End _, _):xs) =
-  let (ys, zs) = getConstructedEndRepr' (i - 1) xs
-  in  (x : ys, zs)
-
--- The first item is not an 'End' or another 'Start'.
-getConstructedEndRepr' i (x : xs) =
-  let (ys, zs) = getConstructedEndRepr' i xs
-  in  (x : ys, zs)
+dropRepr :: Int -> [ASN1Repr] -> [ASN1Repr]
+dropRepr !_ [] = []
+dropRepr 0 xs = xs
+dropRepr i ((Start _, _) : xs) = dropRepr (i + 1) xs
+dropRepr i ((End _, _) : xs) = dropRepr (i - 1) xs
+dropRepr i (_ : xs) = dropRepr i xs
