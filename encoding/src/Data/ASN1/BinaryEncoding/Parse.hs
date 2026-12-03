@@ -21,6 +21,7 @@ module Data.ASN1.BinaryEncoding.Parse
   ) where
 
 import           Control.Arrow ( first )
+import           Data.ASN1.BinaryEncoding.Decode ( decodeEvents )
 import           Data.ASN1.Error ( ASN1Error (..) )
 import           Data.ASN1.Get ( Result (..), getBytes, runGetPos )
 import           Data.ASN1.Serialize ( getHeader )
@@ -171,32 +172,9 @@ isParseDone _                                        = False
 -- | Parse one lazy bytestring and returns on success all ASN.1 events
 -- associated.
 parseLBS :: L.ByteString -> Either ASN1Error [ASN1Event]
-parseLBS lbs = foldrEither process ([], newParseState) (L.toChunks lbs) `mplusEither` onSuccess
- where
-  onSuccess (allEvs, finalState)
-    | isParseDone finalState = Right $ concat $ reverse allEvs
-    | otherwise              = Left ParsingPartial
-
-  process ::
-       ([[ASN1Event]], ParseState)
-    -> ByteString
-    -> Either ASN1Error ([[ASN1Event]], ParseState)
-  process (pevs, cState) bs =
-    runParseState cState bs `mplusEither` \(es, cState') -> Right (es : pevs, cState')
-
-  foldrEither ::
-       (a -> ByteString -> Either ASN1Error a)
-    -> a
-    -> [ByteString]
-    -> Either ASN1Error a
-  foldrEither _ acc []     = Right acc
-  foldrEither f acc (x:xs) = f acc x `mplusEither` \nacc -> foldrEither f nacc xs
+parseLBS = decodeEvents . L.toStrict
 
 -- | Parse one strict bytestring and returns on success all ASN.1 events
 -- associated.
 parseBS :: ByteString -> Either ASN1Error [ASN1Event]
-parseBS bs = runParseState newParseState bs `mplusEither` onSuccess
- where
-  onSuccess (evs, pstate)
-    | isParseDone pstate = Right evs
-    | otherwise          = Left ParsingPartial
+parseBS = decodeEvents

@@ -10,9 +10,9 @@ Portability : unknown
 Decoding of a BER or DER stream into values in a single strict pass over a
 strict bytestring.
 
-The result is that of splitting the stream into events with
-'Data.ASN1.BinaryEncoding.Parse.parseLBS' and then pairing the events into
-values, including which error is reported when there are several: an error
+The result is that of splitting the stream into events with the
+incremental event parser, 'Data.ASN1.BinaryEncoding.Parse.runParseState',
+and then pairing the events into values, including which error is reported when there are several: an error
 in the structure of the stream (and an incomplete stream) is reported in
 preference to an error in a value or a header the policy refuses, which is
 reported in preference to any later one of its kind. Once a value error is
@@ -22,6 +22,7 @@ found, the rest of the stream is only checked for structure.
 module Data.ASN1.BinaryEncoding.Decode
   ( decodeValues
   , decodeReprs
+  , decodeEvents
   ) where
 
 import           Data.ASN1.Error ( ASN1Error (..) )
@@ -88,9 +89,7 @@ decodeWith onStart onPrim onEnd checkHeader input = go 0 [] [] Nothing
         _  -> Left ParsingPartial
     | otherwise = case readHeader input len i of
         HeaderPartial -> Left ParsingPartial
-        HeaderFail j -> Left $ ParsingHeaderFail
-          (show (fromIntegral j :: Word64)
-            ++ ":Failed reading: non canonical encoding of long tag")
+        HeaderFail j -> Left (headerFail j)
         HeaderOk hdr@(ASN1Header cl tag pc hlen) j
           | cl == Universal && tag == 0 -> case stack of
               [] -> go j stack acc err
@@ -160,6 +159,80 @@ decodeWith onStart onPrim onEnd checkHeader input = go 0 [] [] Nothing
    where
     pos = fromIntegral i :: Word64
 {-# INLINE decodeWith #-}
+
+-- | Split a stream into events, as the incremental event parser,
+-- 'Data.ASN1.BinaryEncoding.Parse.runParseState', does when given the whole
+-- stream at once.
+decodeEvents :: ByteString -> Either ASN1Error [ASN1Event]
+decodeEvents input = go 0 [] []
+ where
+  !len = B.length input
+
+  -- Read the next header at position i. The events so far are most recent
+  -- first.
+  go :: Int -> [Frame] -> [ASN1Event] -> Either ASN1Error [ASN1Event]
+  go !i stack acc
+    | i >= len = case stack of
+        [] -> Right (reverse acc)
+        _  -> Left ParsingPartial
+    | otherwise = case readHeader input len i of
+        HeaderPartial -> Left ParsingPartial
+        HeaderFail j -> Left (headerFail j)
+        HeaderOk hdr@(ASN1Header cl tag pc hlen) j
+          | cl == Universal && tag == 0 -> case stack of
+              [] -> go j stack acc
+              Definite _ _ : _ -> Left StreamUnexpectedEOC
+              Indefinite _ : rest -> terminate j rest (ConstructionEnd : acc)
+          | pc -> terminate j (frame (construction hdr) hlen j : stack)
+                    (ConstructionBegin : Header hdr : acc)
+          | otherwise -> case hlen of
+              LenIndefinite -> Left StreamInfinitePrimitive
+              LenShort n -> primitive hdr j (fromIntegral n) stack acc
+              LenLong _ n -> primitive hdr j (fromIntegral n) stack acc
+
+  -- A primitive whose header ends at j, with the length its header gives.
+  primitive :: ASN1Header -> Int -> Word64 -> [Frame] -> [ASN1Event]
+            -> Either ASN1Error [ASN1Event]
+  primitive hdr !j plen stack acc
+    | plen == 0 = terminate j stack (Primitive B.empty : Header hdr : acc)
+    | otherwise =
+        -- The event parser reads the header, ends any construction that
+        -- ends with it, and then reads the contents.
+        let !ended = endsAt (fromIntegral j) stack 0
+            n = fromIntegral plen :: Int
+        in  if ended < 0 then Left StreamConstructionWrongSize else
+            let stack' = drop ended stack
+                acc' = ends ended (Header hdr : acc)
+            in  if n <= 0
+                  then
+                    -- As the event parser reads this case.
+                    if j >= len
+                      then Left ParsingPartial
+                      else terminate j stack' (Primitive B.empty : acc')
+                  else if n > len - j
+                    then Left ParsingPartial
+                    else terminate (j + n) stack'
+                           (Primitive (B.unsafeTake n (B.unsafeDrop j input)) : acc')
+
+  -- End every construction that ends at position i, then continue.
+  terminate :: Int -> [Frame] -> [ASN1Event] -> Either ASN1Error [ASN1Event]
+  terminate !i stack acc = case stack of
+    Definite end _ : rest
+      | pos > end  -> Left StreamConstructionWrongSize
+      | pos == end -> terminate i rest (ConstructionEnd : acc)
+    _ -> go i stack acc
+   where
+    pos = fromIntegral i :: Word64
+
+  ends :: Int -> [ASN1Event] -> [ASN1Event]
+  ends 0 acc  = acc
+  ends !k acc = ends (k - 1) (ConstructionEnd : acc)
+
+-- | The error for a non-canonical long tag read up to position j.
+headerFail :: Int -> ASN1Error
+headerFail j = ParsingHeaderFail
+  (show (fromIntegral j :: Word64)
+    ++ ":Failed reading: non canonical encoding of long tag")
 
 -- | The frame of a construction whose header, with the given length, ends
 -- at position j.

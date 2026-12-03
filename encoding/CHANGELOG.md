@@ -24,6 +24,10 @@ and this project adheres to the
   `ghc-bignum`.
 * Decoding and encoding a long OID arc takes time linear in its length,
   rather than quadratic.
+* `parseBS` and `parseLBS` of `Data.ASN1.BinaryEncoding.Raw` split the input
+  into events in one strict pass, with unchanged results, in time linear in
+  the nesting depth rather than quadratic. The incremental `runParseState` is
+  unchanged.
 * `Data.ASN1.Prim` exports `encodePrimitiveData`, the contents octets of a
   primitive value.
 
