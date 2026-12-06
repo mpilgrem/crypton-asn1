@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to the
 [Haskell Package Versioning Policy](https://pvp.haskell.org/).
 
+## UNRELEASED
+
+* `onNextContainer` and `onNextContainerMaybe` parse a container in place,
+  rather than copying its items out of the stream, and the combinators can
+  be inlined and specialised where they are used. Results are unchanged.
+
 ## 0.10.0 - 2025-08-01
 
 * Depend indirectly on `time-hourglass`, rather than `hourglass`. The fields of

@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE ViewPatterns #-}
 
 {- |
@@ -18,6 +19,7 @@ module Data.ASN1.Prim
   , encodeHeader
   , encodePrimitiveHeader
   , encodePrimitive
+  , encodePrimitiveData
   , decodePrimitive
   , encodeConstructed
   , encodeList
@@ -44,11 +46,12 @@ module Data.ASN1.Prim
   ) where
 
 import           Control.Arrow ( first )
-import           Control.Monad ( unless )
+import           Control.Monad ( forM_, unless, when )
 import           Data.ASN1.BitArray ( BitArray (..), toBitArray )
 import           Data.ASN1.Error ( ASN1Error (..) )
 import           Data.ASN1.Internal
-                   ( bytesOfInt, intOfBytes, putVarEncodingIntegral, uintOfBytes
+                   ( bytesOfInteger, intOfBytes, integerOfBytes, magnitudeBytes
+                   , naturalOfBytes, uintOfBytes
                    )
 import           Data.ASN1.Serialize ( putHeader )
 import           Data.ASN1.Stream ( getConstructedEnd )
@@ -62,21 +65,24 @@ import           Data.ASN1.Types.Lowlevel
                    , ASN1Length (..)
                    )
 import           Data.Bits
-                   ( (.&.), (.|.), clearBit, countTrailingZeros, shiftL, shiftR
+                   ( (.&.), (.|.), bit, countLeadingZeros, countTrailingZeros
+                   , shiftL, shiftR
                    , testBit
                    )
 import           Data.ByteString ( ByteString )
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
+import qualified Data.ByteString.Internal as BI
+import qualified Data.List as L
+import           Foreign.Ptr ( Ptr, plusPtr )
+import           Foreign.Storable ( pokeByteOff )
 import qualified Data.ByteString.Unsafe as B
 import           Data.Char (ord, isDigit)
 import           Data.Hourglass
-                   ( Date (..), DateTime (..), NanoSeconds (..)
+                   ( Date (..), DateTime (..), NanoSeconds (..), TimeOfDay (..)
                    , TimezoneOffset (..), timeParseE, timePrint, timezone_UTC
                    , todNSec
                    )
-import           Data.List ( unfoldr )
-import qualified Data.List.NonEmpty as NE
 import           Data.Maybe ( isJust )
 import           Data.Word ( Word64, Word8 )
 import           Prelude hiding ( exp, exponent )
@@ -115,6 +121,8 @@ encodeHeader _ _ (End _)                       = error "this should not happen"
 encodePrimitiveHeader :: ASN1Length -> ASN1 -> ASN1Header
 encodePrimitiveHeader = encodeHeader False
 
+-- | The contents octets of a primitive value, as 'encodePrimitive' encodes
+-- them. Fails for 'Start' and 'End'.
 encodePrimitiveData :: ASN1 -> ByteString
 encodePrimitiveData (Boolean b)         = B.singleton (if b then 0xff else 0)
 encodePrimitiveData (IntVal i)          = putInteger i
@@ -239,11 +247,11 @@ getEnumerated s = Enumerated <$> getIntegerRaw "enumerated" s
 getIntegerRaw :: String -> ByteString -> Either ASN1Error Integer
 getIntegerRaw typestr s
   | B.length s == 0 = Left . TypeDecodingFailed $ typestr ++ ": null encoding"
-  | B.length s == 1 = Right $ snd $ intOfBytes s
+  | B.length s == 1 = Right $ integerOfBytes s
   | otherwise =
       if (v1 == 0xff && testBit v2 7) || (v1 == 0x0 && not ( testBit v2 7))
         then Left . TypeDecodingFailed $ typestr ++ ": not shortest encoding"
-        else Right $ snd $ intOfBytes s
+        else Right $ integerOfBytes s
  where
   v1 = s `B.index` 0
   v2 = s `B.index` 1
@@ -331,33 +339,64 @@ getNull s
 
 -- | Return an OID.
 getOID :: ByteString -> Either ASN1Error ASN1
-getOID s = case B.unpack s of
-  [] -> Left $ TypeDecodingFailed "OID: no data"
-  (x : xs) -> Right $ OID
-    ( fromIntegral (x `div` 40)
-    : fromIntegral (x `mod` 40)
-    : groupOID xs
-    )
+getOID s
+  | B.null s = Left $ TypeDecodingFailed "OID: no data"
+  | otherwise = Right $ OID
+      ( fromIntegral (x `div` 40)
+      : fromIntegral (x `mod` 40)
+      : arcs 1
+      )
  where
-  groupOID :: [Word8] -> [Integer]
-  groupOID =
-    map (foldl (\acc n -> (acc `shiftL` 7) + fromIntegral n) 0) . groupSubOID
-
-  groupSubOIDHelper [] = Nothing
-  groupSubOIDHelper l  = Just $ spanSubOIDbound l
-
-  groupSubOID :: [Word8] -> [[Word8]]
-  groupSubOID = unfoldr groupSubOIDHelper
-
-  spanSubOIDbound [] = ([], [])
-  spanSubOIDbound (a:as) = if testBit a 7
-    then (clearBit a 7 : ys, zs)
-    else ([a], as)
-   where
-    (ys, zs) = spanSubOIDbound as
+  -- The first two arcs come from the first byte alone. Each further arc is
+  -- a group of bytes with the top bit set, ended by one without it or by
+  -- the end of the contents, of 7 bits each, most significant first.
+  x = B.unsafeHead s
+  n = B.length s
+  arcs :: Int -> [Integer]
+  arcs i
+    | i >= n    = []
+    | otherwise =
+        let !e = groupEnd i
+            !v | e - i < 8 = toInteger (small i e 0)
+               | otherwise = naturalOfBytes (repack i e)
+        in  v : arcs (e + 1)
+  -- The last byte of the group starting at i.
+  groupEnd :: Int -> Int
+  groupEnd !j
+    | testBit (B.unsafeIndex s j) 7 && j + 1 < n = groupEnd (j + 1)
+    | otherwise = j
+  -- At most eight groups of 7 bits: at most 56 bits.
+  small :: Int -> Int -> Word64 -> Word64
+  small !i !e !acc
+    | i > e = acc
+    | otherwise =
+        small (i + 1) e ((acc `shiftL` 7) .|. fromIntegral (B.unsafeIndex s i .&. 0x7f))
+  -- The 7-bit groups of bytes i to e, as big-endian bytes.
+  repack :: Int -> Int -> ByteString
+  repack i e =
+    let !k = e - i + 1
+        !m = (7 * k + 7) `div` 8
+    in  BI.unsafeCreate m $ \p -> do
+          let go !j !acc !nbits !pos
+                | j < i = when (pos >= 0) $
+                    -- The remaining bits, then zeros.
+                    pokeByteOff p pos (fromIntegral acc :: Word8)
+                      >> zeros (pos - 1)
+                | otherwise = do
+                    let acc' = acc .|. (fromIntegral (B.unsafeIndex s j .&. 0x7f) `shiftL` nbits)
+                        nbits' = nbits + 7
+                    if nbits' >= 8
+                      then do
+                        pokeByteOff p pos (fromIntegral acc' :: Word8)
+                        go (j - 1) (acc' `shiftR` 8) (nbits' - 8) (pos - 1)
+                      else go (j - 1) acc' nbits' pos
+              zeros !pos = when (pos >= 0) $
+                pokeByteOff p pos (0 :: Word8) >> zeros (pos - 1)
+          go e (0 :: Word) (0 :: Int) (m - 1)
 
 getTime :: ASN1TimeType -> ByteString -> Either ASN1Error ASN1
 getTime timeType bs
+  | Just t <- getCanonicalTime timeType bs = Right t
   | hasNonASCII bs = decodingError "contains non ASCII characters"
   | otherwise =
       case timeParseE format (BC.unpack bs) of -- BC.unpack is safe as we check ASCIIness first
@@ -433,8 +472,40 @@ getTime timeType bs
   hasNonASCII = isJust . B.find (> 0x7f)
 
 -- FIXME need msec printed
+-- | The forms of time that DER requires, YYMMDDHHMMSSZ (UTCTime) and
+-- YYYYMMDDHHMMSSZ (GeneralizedTime), read directly. The result is what
+-- 'getTime' gives for them by way of time-hourglass's 'timeParseE', which
+-- does not check the range of any field: a month of 00 is December and of
+-- 13 is January, and a UTCTime year YY is 19YY from 50 and 20YY below.
+-- Anything else is Nothing.
+getCanonicalTime :: ASN1TimeType -> ByteString -> Maybe ASN1
+getCanonicalTime timeType bs
+  | B.length bs /= len || B.unsafeIndex bs (len - 1) /= 0x5a = Nothing
+  | not (allDigits 0) = Nothing
+  | otherwise = Just $ ASN1Time timeType
+      (DateTime (Date year month (two (o + 4)))
+                (TimeOfDay (fromIntegral (two (o + 6))) (fromIntegral (two (o + 8)))
+                           (fromIntegral (two (o + 10))) 0))
+      (Just timezone_UTC)
+ where
+  -- The length, and the number of year digits beyond two.
+  (len, o) = case timeType of
+    TimeUTC         -> (13, 0)
+    TimeGeneralized -> (15, 2)
+  allDigits !i
+    | i >= len - 1 = True
+    | otherwise = let w = B.unsafeIndex bs i in w >= 0x30 && w <= 0x39 && allDigits (i + 1)
+  digit i = fromIntegral (B.unsafeIndex bs i - 0x30) :: Int
+  two i = 10 * digit i + digit (i + 1)
+  year = case timeType of
+    TimeUTC -> let yy = two 0 in if yy < 50 then 2000 + yy else 1900 + yy
+    TimeGeneralized -> 100 * two 0 + two 2
+  month = toEnum ((two (o + 2) - 1) `mod` 12)
+
 putTime :: ASN1TimeType -> DateTime -> Maybe TimezoneOffset -> ByteString
-putTime ty dt mtz = BC.pack etime
+putTime ty dt mtz
+  | Just bs <- putCanonicalTime ty dt mtz = bs
+  | otherwise = BC.pack etime
  where
   etime
     | ty == TimeUTC = timePrint "YYMMDDHMIS" dt ++ tzStr
@@ -446,8 +517,53 @@ putTime ty dt mtz = BC.pack etime
       | tz == timezone_UTC -> "Z"
       | otherwise          -> show tz
 
+-- | The bytes of 'putTime' for a date that exists, a time of day within
+-- range, and no time zone or UTC, written directly. time-hourglass's
+-- 'timePrint' gives the same bytes for these; for other dates it may first
+-- normalise the date, depending on whether a rewrite rule fires, so they are
+-- left to it.
+putCanonicalTime ::
+     ASN1TimeType
+  -> DateTime
+  -> Maybe TimezoneOffset
+  -> Maybe ByteString
+putCanonicalTime ty (DateTime (Date y mon d) (TimeOfDay h mi sec ns)) mtz
+  | not validZone = Nothing
+  | y < minYear || y > 9999 = Nothing
+  | d < 1 || d > daysInMonth = Nothing
+  | h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59 = Nothing
+  | ns < 0 || ns >= 1000000000 = Nothing
+  | otherwise = Just $ BI.unsafeCreate (yearLen + 10 + zoneLen) $ \p -> do
+      case ty of
+        TimeUTC -> two p 0 (y `mod` 100)
+        TimeGeneralized -> two p 0 (y `div` 100) >> two p 2 (y `mod` 100)
+      two p yearLen (m + 1)
+      two p (yearLen + 2) d
+      two p (yearLen + 4) (fromIntegral h)
+      two p (yearLen + 6) (fromIntegral mi)
+      two p (yearLen + 8) (fromIntegral sec)
+      when (zoneLen == 1) $ pokeByteOff p (yearLen + 10) (0x5a :: Word8)
+ where
+  m = fromEnum mon
+  (minYear, yearLen) = case ty of
+    TimeUTC         -> (1900, 2)
+    TimeGeneralized -> (1000, 4)
+  (validZone, zoneLen) = case mtz of
+    Nothing -> (True, 0)
+    Just tz | tz == timezone_UTC -> (True, 1)
+            | otherwise          -> (False, 0)
+  leap = (y `mod` 4 == 0 && y `mod` 100 /= 0) || y `mod` 400 == 0
+  daysInMonth = case m of
+    1 -> if leap then 29 else 28
+    _ | m `elem` [3, 5, 8, 10] -> 30
+      | otherwise -> 31
+  two :: Ptr Word8 -> Int -> Int -> IO ()
+  two p o v = do
+    pokeByteOff p o (fromIntegral (0x30 + v `div` 10) :: Word8)
+    pokeByteOff p (o + 1) (fromIntegral (0x30 + v `mod` 10) :: Word8)
+
 putInteger :: Integer -> ByteString
-putInteger i = B.pack $ NE.toList $ bytesOfInt i
+putInteger = bytesOfInteger
 
 putBitString :: BitArray -> ByteString
 putBitString (BitArray n bits) =
@@ -462,14 +578,68 @@ putString l = l
 putOID :: [Integer] -> ByteString
 putOID oids = case oids of
   (oid1:oid2:suboids) ->
-    let eoidclass = fromIntegral (oid1 * 40 + oid2)
-        subeoids  = B.concat $ map encode suboids
-    in  B.cons eoidclass subeoids
+    -- The first byte is the low byte of oid1 * 40 + oid2. Each further arc
+    -- is its 7-bit groups, most significant first, with the top bit set on
+    -- all but the last; zero is one byte and a negative arc nothing.
+    let eoidclass = fromIntegral (oid1 * 40 + oid2) :: Word8
+        arcs = map arc suboids
+        total = L.foldl' (\acc a -> acc + arcSize a) 1 arcs
+    in  BI.unsafeCreate total $ \p -> do
+          pokeByteOff p 0 eoidclass
+          writeArcs (p `plusPtr` 1) arcs
   _ -> error ("invalid OID format " ++ show oids)
  where
-  encode x
-    | x == 0    = B.singleton 0
-    | otherwise = putVarEncodingIntegral x
+  arc :: Integer -> Arc
+  arc x
+    | x == 0 = ArcSmall 0 1
+    | x < 0 = ArcNone
+    | x < bit 63 =
+        let w = fromInteger x :: Word64
+        in  ArcSmall w ((64 - countLeadingZeros w + 6) `div` 7)
+    | otherwise =
+        let mb = magnitudeBytes x
+            bits = 8 * B.length mb - countLeadingZeros (B.unsafeHead mb)
+        in  ArcBig mb ((bits + 6) `div` 7)
+
+data Arc
+  = ArcNone
+  | ArcSmall !Word64 !Int      -- ^ The value and its number of groups.
+  | ArcBig !ByteString !Int    -- ^ The big-endian bytes and the number of groups.
+
+arcSize :: Arc -> Int
+arcSize ArcNone        = 0
+arcSize (ArcSmall _ g) = g
+arcSize (ArcBig _ g)   = g
+
+writeArcs :: Ptr Word8 -> [Arc] -> IO ()
+writeArcs _ [] = pure ()
+writeArcs p (a : as) = do
+  writeArc p a
+  writeArcs (p `plusPtr` arcSize a) as
+
+-- | Write the groups of an arc, the last one at offset g - 1.
+writeArc :: Ptr Word8 -> Arc -> IO ()
+writeArc _ ArcNone = pure ()
+writeArc p (ArcSmall w g) =
+  forM_ [0 .. g - 1] $ \k ->
+    pokeByteOff p k (group k g (fromIntegral (w `shiftR` (7 * (g - 1 - k)))))
+writeArc p (ArcBig mb g) = go (B.length mb - 1) (0 :: Word) (0 :: Int) (g - 1)
+ where
+  go !j !acc !nbits !pos
+    | pos < 0 = pure ()
+    | nbits >= 7 = do
+        pokeByteOff p pos (group pos g (fromIntegral acc))
+        go j (acc `shiftR` 7) (nbits - 7) (pos - 1)
+    | j < 0 = pokeByteOff p pos (group pos g (fromIntegral acc))
+    | otherwise =
+        go (j - 1) (acc .|. (fromIntegral (B.unsafeIndex mb j) `shiftL` nbits))
+           (nbits + 8) pos
+
+-- | The group at offset k of g: its low 7 bits, with the top bit set unless
+-- it is the last.
+group :: Int -> Int -> Word8 -> Word8
+group k g w = (w .&. 0x7f) .|. (if k == g - 1 then 0 else 0x80)
+{-# INLINE group #-}
 
 putDouble :: Double -> ByteString
 putDouble d

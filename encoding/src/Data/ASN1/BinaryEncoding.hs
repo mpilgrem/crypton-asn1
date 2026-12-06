@@ -13,20 +13,16 @@ module Data.ASN1.BinaryEncoding
   , DER (..)
   ) where
 
-import           Data.ASN1.BinaryEncoding.Parse ( parseLBS )
-import           Data.ASN1.BinaryEncoding.Writer ( toLazyByteString )
+import           Data.ASN1.BinaryEncoding.Decode ( decodeReprs, decodeValues )
+import           Data.ASN1.BinaryEncoding.Encode ( encodeDER )
 import           Data.ASN1.Encoding
                    ( ASN1Decoding (..), ASN1DecodingRepr (..), ASN1Encoding (..)
                    )
 import           Data.ASN1.Error ( ASN1Error (..) )
-import           Data.ASN1.Prim
-                   ( decodePrimitive, encodeConstructed, encodePrimitive )
-import           Data.ASN1.Stream ( ASN1Repr )
-import           Data.ASN1.Types ( ASN1 (..), ASN1ConstructionType (..) )
 import           Data.ASN1.Types.Lowlevel
-                   ( ASN1Class (..), ASN1Event (..), ASN1Header (..)
-                   , ASN1Length (..)
-                   )
+                   ( ASN1Header (..), ASN1Length (..) )
+import           Data.Bits ( shiftL )
+import qualified Data.ByteString.Lazy as L
 
 -- | Basic Encoding Rules (BER).
 data BER = BER
@@ -35,51 +31,19 @@ data BER = BER
 data DER = DER
 
 instance ASN1DecodingRepr BER where
-  decodeASN1Repr _ lbs = parseLBS lbs >>= decodeEventASN1Repr (const Nothing)
+  decodeASN1Repr _ = decodeReprs (const Nothing) . L.toStrict
 
 instance ASN1Decoding BER where
-  decodeASN1 _ lbs =
-    map fst <$> (parseLBS lbs >>= decodeEventASN1Repr (const Nothing))
+  decodeASN1 _ = decodeValues (const Nothing) . L.toStrict
 
 instance ASN1DecodingRepr DER where
-  decodeASN1Repr _ lbs = parseLBS lbs >>= decodeEventASN1Repr checkDER
+  decodeASN1Repr _ = decodeReprs checkDER . L.toStrict
 
 instance ASN1Decoding DER where
-  decodeASN1 _ lbs =
-    map fst <$> (parseLBS lbs >>= decodeEventASN1Repr checkDER)
+  decodeASN1 _ = decodeValues checkDER . L.toStrict
 
 instance ASN1Encoding DER where
-  encodeASN1 _ l = toLazyByteString $ encodeToRaw l
-
-decodeConstruction :: ASN1Header -> ASN1ConstructionType
-decodeConstruction (ASN1Header Universal 0x10 _ _) = Sequence
-decodeConstruction (ASN1Header Universal 0x11 _ _) = Set
-decodeConstruction (ASN1Header c t _ _)            = Container c t
-
--- | An error is returned as 'Left' rather than thrown, so that it reaches
--- the caller of 'decodeASN1' and 'decodeASN1Repr' as the type says.
-decodeEventASN1Repr ::
-     (ASN1Header -> Maybe ASN1Error)
-  -> [ASN1Event]
-  -> Either ASN1Error [ASN1Repr]
-decodeEventASN1Repr checkHeader = loop [] []
- where
-  loop out _ [] = Right $ reverse out
-  loop out acc (h@(Header hdr@(ASN1Header _ _ True _)):ConstructionBegin:xs) =
-    let ctype = decodeConstruction hdr
-    in  case checkHeader hdr of
-          Nothing  ->
-            loop ((Start ctype, [h, ConstructionBegin]) : out) (ctype:acc) xs
-          Just err -> Left err
-  loop out acc (h@(Header hdr@(ASN1Header _ _ False _)):p@(Primitive prim):xs) =
-    case checkHeader hdr of
-      Nothing -> case decodePrimitive hdr prim of
-        Left err  -> Left err
-        Right obj -> loop ((obj, [h, p]) : out) acc xs
-      Just err -> Left err
-  loop out (ctype:acc) (ConstructionEnd:xs) =
-    loop ((End ctype, [ConstructionEnd]) : out) acc xs
-  loop _ _ (x:_) = Left $ StreamUnexpectedSituation (show x)
+  encodeASN1 _ = L.fromStrict . encodeDER
 
 -- | DER header need to be all of finite size and of minimum possible size.
 checkDER :: ASN1Header -> Maybe ASN1Error
@@ -93,26 +57,9 @@ checkDER (ASN1Header _ _ _ len) = checkLength len
     | n == 1 && i < 0x80  =
         Just $ PolicyFailed "DER" "long length should be a short length"
     | n == 1 && i >= 0x80 = Nothing
-    | otherwise = if i >= 2^((n-1)*8) && i < 2^(n*8)
+    | otherwise = if i >= pow256 (n - 1) && i < pow256 n
         then Nothing
         else Just $ PolicyFailed "DER" "long length is not shortest"
-
-encodeToRaw :: [ASN1] -> [ASN1Event]
-encodeToRaw = concatMap writeTree . mkTree
- where
-  writeTree (p@(Start _),children) = snd $ encodeConstructed p children
-  writeTree (p,_)                  = snd $ encodePrimitive p
-
-  mkTree [] = []
-  mkTree (x@(Start _):xs) =
-    let (tree, r) = spanEnd 0 xs
-    in  (x, tree):mkTree r
-  mkTree (p:xs) = (p, []) : mkTree xs
-
-  spanEnd :: Int -> [ASN1] -> ([ASN1], [ASN1])
-  spanEnd _ []             = ([], [])
-  spanEnd 0 (x@(End _):xs) = ([x], xs)
-  spanEnd lvl (x:xs)       = case x of
-    Start _ -> let (ys, zs) = spanEnd (lvl+1) xs in (x:ys, zs)
-    End _   -> let (ys, zs) = spanEnd (lvl-1) xs in (x:ys, zs)
-    _       -> let (ys, zs) = spanEnd lvl xs in (x:ys, zs)
+  -- 256 ^ k as an Int, wrapping as (^) does: 0 from k = 8.
+  pow256 :: Int -> Int
+  pow256 k = 1 `shiftL` (8 * k)

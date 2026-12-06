@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to the
 [Haskell Package Versioning Policy](https://pvp.haskell.org/).
 
+## UNRELEASED
+
+* `getConstructedEnd` and `getConstructedEndRepr` produce their two results by
+  separate traversals, without allocating a pair for every value.
+
 ## 0.4.1 - 2025-08-02
 
 * `Data.ASN1.Types` re-exports all of `Data.ASN1.OID`.

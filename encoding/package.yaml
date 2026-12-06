@@ -26,6 +26,11 @@ dependencies:
 - crypton-asn1-types >= 0.4 && < 0.5
 - time-hourglass < 0.4
 
+when:
+- condition: impl(ghc >= 9.0)
+  dependencies:
+  - ghc-bignum
+
 ghc-options:
 - -Wall
 

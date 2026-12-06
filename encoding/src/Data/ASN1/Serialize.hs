@@ -1,4 +1,5 @@
-{-# LANGUAGE CPP #-}
+{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE CPP          #-}
 
 {- |
 Module      : Data.ASN1.Serialize
@@ -11,26 +12,20 @@ Portability : unknown
 module Data.ASN1.Serialize
   ( getHeader
   , putHeader
+  , headerSize
+  , pokeHeader
   ) where
 
 import           Control.Monad ( when )
 import           Data.ASN1.Get ( Get, getBytes, getWord8 )
-import           Data.ASN1.Internal ( bytesOfUInt, putVarEncodingIntegral )
 import           Data.ASN1.Types.Lowlevel
                    ( ASN1Class, ASN1Header (..), ASN1Length (..), ASN1Tag )
 import           Data.Bits ( (.&.), (.|.), clearBit, shiftL, shiftR, testBit )
 import qualified Data.ByteString as B
-import           Data.List.NonEmpty ( NonEmpty (..), (<|) )
-import qualified Data.List.NonEmpty as NE
+import qualified Data.ByteString.Internal as BI
+import           Foreign.Ptr ( Ptr, plusPtr )
+import           Foreign.Storable ( pokeByteOff )
 import           Data.Word ( Word8 )
-
--- | Helper function while base < 4.15.0.0 (GHC < 9.0.1) is supported.
-singletonNE :: a -> NonEmpty a
-#if MIN_VERSION_base(4,15,0)
-singletonNE = NE.singleton
-#else
-singletonNE a = a :| []
-#endif
 
 -- | Parse an ASN1 header.
 getHeader :: Get ASN1Header
@@ -84,29 +79,73 @@ getLength = do
 
 -- | putIdentifier encode an ASN1 Identifier into a marshalled value.
 putHeader :: ASN1Header -> B.ByteString
-putHeader (ASN1Header cl tag pc len) = B.concat
-  [ B.singleton word1
-  , if tag < 0x1f then B.empty else tagBS
-  , lenBS
-  ]
+putHeader hdr = BI.unsafeCreate (headerSize hdr) (`pokeHeader` hdr)
+
+-- | The number of bytes of 'putHeader'. Fails as 'putHeader' does on a
+-- length that cannot be encoded.
+headerSize :: ASN1Header -> Int
+headerSize (ASN1Header _ tag _ len) = 1 + tagSize + lengthSize len
+ where
+  tagSize = if tag < 0x1f then 0 else varSize tag
+
+-- | Write the bytes of 'putHeader'.
+pokeHeader :: Ptr Word8 -> ASN1Header -> IO ()
+pokeHeader p (ASN1Header cl tag pc len) = do
+  pokeByteOff p 0 word1
+  if tag < 0x1f
+    then pokeLength (p `plusPtr` 1) len
+    else do
+      let n = varSize tag
+      pokeVar (p `plusPtr` 1) n tag
+      pokeLength (p `plusPtr` (1 + n)) len
  where
   cli = shiftL (fromIntegral $ fromEnum cl) 6
   pcval = shiftL (if pc then 0x1 else 0x0) 5
   tag0 = if tag < 0x1f then fromIntegral tag else 0x1f
-  word1 = cli .|. pcval .|. tag0
-  lenBS = B.pack $ NE.toList $ putLength len
-  tagBS = putVarEncodingIntegral tag
+  word1 = cli .|. pcval .|. tag0 :: Word8
 
--- | putLength encode a length into a ASN1 length. See 'getLength' for the
--- encoding rules.
-putLength :: ASN1Length -> NonEmpty Word8
-putLength (LenShort i)
-  | i < 0 || i > 0x7f = error "putLength: short length is not between 0x0 and 0x80"
-  | otherwise         = singletonNE (fromIntegral i)
-putLength (LenLong _ i)
-  | i < 0     = error "putLength: long length is negative"
-  | otherwise = lenbytes <| lw
+-- | The number of bytes of the base-128 encoding of a long tag: none for zero or less.
+varSize :: Int -> Int
+varSize = go 0
  where
-  lw = bytesOfUInt $ fromIntegral i
-  lenbytes = fromIntegral (length lw .|. 0x80)
-putLength LenIndefinite = singletonNE 0x80
+  go !n x
+    | x <= 0    = n
+    | otherwise = go (n + 1) (x `shiftR` 7)
+
+-- | Write the 'varSize' bytes of the base-128 encoding of a long tag.
+pokeVar :: Ptr Word8 -> Int -> Int -> IO ()
+pokeVar p n = go (n - 1)
+ where
+  go !k !v
+    | k < 0     = pure ()
+    | otherwise = do
+        let more = if k == n - 1 then 0 else 0x80
+        pokeByteOff p k (fromIntegral (v .&. 0x7f) .|. more :: Word8)
+        go (k - 1) (v `shiftR` 7)
+
+lengthSize :: ASN1Length -> Int
+lengthSize (LenShort i)
+  | i < 0 || i > 0x7f = error "putLength: short length is not between 0x0 and 0x80"
+  | otherwise         = 1
+lengthSize (LenLong _ i)
+  | i < 0     = error "putLength: long length is negative"
+  | otherwise = 1 + uintSize i
+lengthSize LenIndefinite = 1
+
+-- | The number of bytes of a non-negative Int, big-endian, at least one.
+uintSize :: Int -> Int
+uintSize i = if i <= 0xff then 1 else 1 + uintSize (i `shiftR` 8)
+
+pokeLength :: Ptr Word8 -> ASN1Length -> IO ()
+pokeLength p l = case l of
+  LenShort i -> pokeByteOff p 0 (fromIntegral i :: Word8)
+  LenLong _ i -> do
+    let n = uintSize i
+    pokeByteOff p 0 (fromIntegral n .|. 0x80 :: Word8)
+    let go k !v
+          | k < 1     = pure ()
+          | otherwise = do
+              pokeByteOff p k (fromIntegral v :: Word8)
+              go (k - 1) (v `shiftR` 8)
+    go n i
+  LenIndefinite -> pokeByteOff p 0 (0x80 :: Word8)
